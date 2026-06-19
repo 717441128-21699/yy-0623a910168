@@ -3,6 +3,34 @@ import type { Fleet, Player, ChatMessage, GapInfo, FleetCardData } from '@/types
 import { parseCommand } from '@/utils/parser'
 import { analyzeGaps, generateId } from '@/utils/analyzer'
 
+const STORAGE_KEY = 'juben_fleet_data_v1'
+
+interface PersistData {
+  fleets: Fleet[]
+  players: Player[]
+  messages: ChatMessage[]
+  currentRole: 'admin' | 'player'
+}
+
+function loadPersisted(): PersistData | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY)
+    if (!raw) return null
+    return JSON.parse(raw) as PersistData
+  } catch (e) {
+    console.warn('读取本地数据失败', e)
+    return null
+  }
+}
+
+function savePersisted(data: PersistData) {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(data))
+  } catch (e) {
+    console.warn('保存本地数据失败', e)
+  }
+}
+
 interface FleetStore {
   fleets: Fleet[]
   players: Player[]
@@ -14,6 +42,7 @@ interface FleetStore {
   toggleSidebar: () => void
   processCommand: (input: string) => void
 
+  _persist: () => void
   _addMessage: (msg: ChatMessage) => void
   _createFleet: (params: string[]) => void
   _signupPlayer: (params: string[]) => void
@@ -39,25 +68,55 @@ function buildCardData(fleet: Fleet, players: Player[]): FleetCardData {
   }
 }
 
+const PLAYER_ALLOWED = new Set(['signup', 'quit', 'view', 'help'])
+const ADMIN_ONLY_NAMES: Record<string, string> = {
+  drive: '#开车',
+  waitlist: '#候补',
+  kick: '#踢人',
+  lock: '#锁车',
+  reschedule: '#改时间',
+}
+
+const persisted = loadPersisted()
+const initialMessages: ChatMessage[] = persisted?.messages && persisted.messages.length > 0
+  ? persisted.messages
+  : [
+      {
+        id: generateId(),
+        type: 'system' as const,
+        content: '🎭 欢迎来到剧本杀车队招募助手！发送 #帮助 查看所有指令，管理员发送 #开车 开始组车',
+        sender: 'assistant' as const,
+        timestamp: now(),
+      },
+    ]
+
 export const useFleetStore = create<FleetStore>((set, get) => ({
-  fleets: [],
-  players: [],
-  messages: [
-    {
-      id: generateId(),
-      type: 'system',
-      content: '🎭 欢迎来到剧本杀车队招募助手！发送 #帮助 查看所有指令，管理员发送 #开车 开始组车',
-      sender: 'assistant',
-      timestamp: now(),
-    },
-  ],
-  currentRole: 'admin',
+  fleets: persisted?.fleets || [],
+  players: persisted?.players || [],
+  messages: initialMessages,
+  currentRole: persisted?.currentRole || 'admin',
   sidebarOpen: true,
 
-  setCurrentRole: (role) => set({ currentRole: role }),
+  setCurrentRole: (role) => {
+    set({ currentRole: role })
+    get()._persist()
+  },
   toggleSidebar: () => set(s => ({ sidebarOpen: !s.sidebarOpen })),
 
-  _addMessage: (msg) => set(s => ({ messages: [...s.messages, msg] })),
+  _persist: () => {
+    const s = get()
+    savePersisted({
+      fleets: s.fleets,
+      players: s.players,
+      messages: s.messages,
+      currentRole: s.currentRole,
+    })
+  },
+
+  _addMessage: (msg) => {
+    set(s => ({ messages: [...s.messages, msg] }))
+    get()._persist()
+  },
 
   processCommand: (input) => {
     const parsed = parseCommand(input)
@@ -71,6 +130,19 @@ export const useFleetStore = create<FleetStore>((set, get) => ({
       timestamp: now(),
     }
     set(s => ({ messages: [...s.messages, userMsg] }))
+
+    if (role === 'player' && !PLAYER_ALLOWED.has(parsed.type)) {
+      const cmdName = ADMIN_ONLY_NAMES[parsed.type] || parsed.type
+      get()._addMessage({
+        id: generateId(),
+        type: 'bot',
+        content: `🚫 当前为【玩家】身份，没有权限执行 ${cmdName} 操作\n请切换到【管理员】身份后再试`,
+        sender: 'assistant',
+        timestamp: now(),
+      })
+      get()._persist()
+      return
+    }
 
     switch (parsed.type) {
       case 'drive':
@@ -149,21 +221,84 @@ export const useFleetStore = create<FleetStore>((set, get) => ({
       fleetId: fleetId,
       cardData,
     })
+    get()._persist()
   },
 
   _signupPlayer: (params) => {
-    if (params.length < 6) {
+    if (params.length < 7) {
       get()._addMessage({
         id: generateId(),
         type: 'bot',
-        content: '⚠️ 格式错误！正确格式：#报名 车队ID 昵称 性别倾向 经验 雷点 定金 可接受角色\n示例：#报名 A1B2 小紫 女/反串 10本+ 不接受恐怖 已付 情感/推理',
+        content: '⚠️ 格式错误！缺少必填参数\n正确格式：#报名 车队ID 昵称 性别倾向 经验 雷点 定金 可接受角色\n示例：#报名 A1B2 小紫 女/反串 10本+ 不接受恐怖 已付 情感/推理\n请确保依次填写：昵称、性别倾向、玩本经验、雷点、是否付定金、可接受角色',
         sender: 'assistant',
         timestamp: now(),
       })
       return
     }
 
-    const fleetId = params[0]
+    const [fleetId, nickname, genderPref, experience, triggers, depositRaw, acceptedRoles] = params
+
+    if (!nickname.trim()) {
+      get()._addMessage({
+        id: generateId(),
+        type: 'bot',
+        content: '⚠️ 昵称不能为空',
+        sender: 'assistant',
+        timestamp: now(),
+      })
+      return
+    }
+    if (!genderPref.trim()) {
+      get()._addMessage({
+        id: generateId(),
+        type: 'bot',
+        content: '⚠️ 性别倾向不能为空',
+        sender: 'assistant',
+        timestamp: now(),
+      })
+      return
+    }
+    if (!experience.trim()) {
+      get()._addMessage({
+        id: generateId(),
+        type: 'bot',
+        content: '⚠️ 玩本经验不能为空',
+        sender: 'assistant',
+        timestamp: now(),
+      })
+      return
+    }
+    if (!triggers.trim()) {
+      get()._addMessage({
+        id: generateId(),
+        type: 'bot',
+        content: '⚠️ 雷点不能为空（如无雷点请填"无"）',
+        sender: 'assistant',
+        timestamp: now(),
+      })
+      return
+    }
+    if (!depositRaw.trim()) {
+      get()._addMessage({
+        id: generateId(),
+        type: 'bot',
+        content: '⚠️ 定金状态不能为空（请填"已付"或"未付"）',
+        sender: 'assistant',
+        timestamp: now(),
+      })
+      return
+    }
+    if (!acceptedRoles.trim()) {
+      get()._addMessage({
+        id: generateId(),
+        type: 'bot',
+        content: '⚠️ 可接受角色不能为空（请填写你能接受的角色类型，如"情感/推理/恐怖"）',
+        sender: 'assistant',
+        timestamp: now(),
+      })
+      return
+    }
+
     const fleet = get().fleets.find(f => f.id === fleetId)
     if (!fleet) {
       get()._addMessage({
@@ -187,7 +322,6 @@ export const useFleetStore = create<FleetStore>((set, get) => ({
       return
     }
 
-    const nickname = params[1]
     const existing = get().players.find(p => p.fleetId === fleetId && p.nickname === nickname && p.status !== 'kicked')
     if (existing) {
       get()._addMessage({
@@ -207,11 +341,11 @@ export const useFleetStore = create<FleetStore>((set, get) => ({
       id: generateId(),
       fleetId,
       nickname,
-      genderPref: params[2] || '不限',
-      experience: params[3] || '未说明',
-      triggers: params[4] || '无',
-      depositPaid: params[5] === '已付',
-      acceptedRoles: params[6] || '不限',
+      genderPref,
+      experience,
+      triggers,
+      depositPaid: depositRaw === '已付',
+      acceptedRoles,
       status: playerStatus,
       signedUpAt: now(),
     }
@@ -226,7 +360,7 @@ export const useFleetStore = create<FleetStore>((set, get) => ({
     get()._addMessage({
       id: generateId(),
       type: 'bot',
-      content: `${statusText}！玩家「${nickname}」已加入车队 ${fleetId}（${fleet.scriptName}）`,
+      content: `${statusText}！玩家「${nickname}」已加入车队 ${fleetId}（${fleet.scriptName}）\n性别倾向：${genderPref}\n玩本经验：${experience}\n雷点：${triggers}\n定金：${depositRaw}\n可接受角色：${acceptedRoles}`,
       sender: 'assistant',
       timestamp: now(),
       fleetId,
@@ -249,6 +383,7 @@ export const useFleetStore = create<FleetStore>((set, get) => ({
         })
       }
     }
+    get()._persist()
   },
 
   _waitlistPlayer: (params) => {
@@ -295,6 +430,7 @@ export const useFleetStore = create<FleetStore>((set, get) => ({
       fleetId,
       cardData,
     })
+    get()._persist()
   },
 
   _kickPlayer: (params) => {
@@ -347,6 +483,7 @@ export const useFleetStore = create<FleetStore>((set, get) => ({
       fleetId,
       cardData,
     })
+    get()._persist()
   },
 
   _lockFleet: (params) => {
@@ -394,6 +531,7 @@ export const useFleetStore = create<FleetStore>((set, get) => ({
       cardData,
       isCompletionCard: true,
     })
+    get()._persist()
   },
 
   _rescheduleFleet: (params) => {
@@ -441,14 +579,15 @@ export const useFleetStore = create<FleetStore>((set, get) => ({
       fleetId,
       cardData,
     })
+    get()._persist()
   },
 
   _quitFleet: (params) => {
-    if (params.length < 1) {
+    if (params.length < 2) {
       get()._addMessage({
         id: generateId(),
         type: 'bot',
-        content: '⚠️ 格式错误！正确格式：#退出 车队ID',
+        content: '⚠️ 格式错误！正确格式：#退出 车队ID 昵称',
         sender: 'assistant',
         timestamp: now(),
       })
@@ -456,6 +595,7 @@ export const useFleetStore = create<FleetStore>((set, get) => ({
     }
 
     const fleetId = params[0]
+    const nickname = params[1]
     const fleet = get().fleets.find(f => f.id === fleetId)
     if (!fleet) {
       get()._addMessage({
@@ -468,7 +608,6 @@ export const useFleetStore = create<FleetStore>((set, get) => ({
       return
     }
 
-    const nickname = params[1] || '匿名玩家'
     const player = get().players.find(p => p.fleetId === fleetId && p.nickname === nickname && p.status === 'confirmed')
     if (!player) {
       get()._addMessage({
@@ -505,6 +644,7 @@ export const useFleetStore = create<FleetStore>((set, get) => ({
       fleetId,
       cardData,
     })
+    get()._persist()
   },
 
   _viewFleet: (params) => {
@@ -562,6 +702,7 @@ export const useFleetStore = create<FleetStore>((set, get) => ({
       fleetId,
       cardData,
     })
+    get()._persist()
   },
 
   _showHelp: () => {
@@ -578,7 +719,10 @@ export const useFleetStore = create<FleetStore>((set, get) => ({
 🔒 #锁车 车队ID — 锁定车队并输出成车汇总
 🕐 #改时间 车队ID 新日期 — 修改车队时间
 👋 #退出 车队ID 昵称 — 退出车队
-👁 #查看 [车队ID] — 查看车队列表或详情`
+👁 #查看 [车队ID] — 查看车队列表或详情
+
+⚠️ 管理员专属操作：开车、候补、踢人、锁车、改时间
+   玩家身份仅可使用：报名、退出、查看、帮助`
 
     get()._addMessage({
       id: generateId(),
@@ -587,5 +731,6 @@ export const useFleetStore = create<FleetStore>((set, get) => ({
       sender: 'assistant',
       timestamp: now(),
     })
+    get()._persist()
   },
 }))
